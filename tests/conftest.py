@@ -65,6 +65,8 @@ class FakeVexAuth:
     codes: dict[str, str] = field(default_factory=lambda: {"owner-code": OWNER, "viewer-code": VIEWER})
     counts: dict[str, tuple[int, int]] = field(default_factory=dict)
     cleared: list[str] = field(default_factory=list)
+    blocked: set[str] = field(default_factory=set)
+    comments: dict[str, str] = field(default_factory=dict)  # comment id: photo id
     down: bool = False
 
     def __call__(self, request: httpx.Request) -> httpx.Response:
@@ -76,7 +78,14 @@ class FakeVexAuth:
             body = json.loads(request.content)
             assert body["redirect_uri"] == "http://cats.test/"
             user = self.codes.pop(body["code"], None)
-            return httpx.Response(200, json={"user": {"id": user}}) if user else httpx.Response(400, json={})
+            body = {"user": {"id": user, "login": f"user{user}", "display_name": f"User{user}"}}
+            return httpx.Response(200, json=body) if user else httpx.Response(400, json={})
+        if path.startswith("/v2/social/cats/blocks/"):
+            (self.blocked.add if request.method == "PUT" else self.blocked.discard)(path.rsplit("/", 1)[1])
+            return httpx.Response(204)
+        if path.startswith("/v2/social/cats/comments/"):
+            item = self.comments.pop(path.rsplit("/", 1)[1], None)
+            return httpx.Response(200, json={"item": item}) if item else httpx.Response(404, json={})
         if request.method == "DELETE":
             self.cleared.append(path.removeprefix("/v2/social/cats/"))
             return httpx.Response(204)
@@ -101,6 +110,16 @@ class Gallery:
     async def sign_in(self) -> None:
         got = await self.http.post("/api/v2/session", json={"code": "owner-code"})
         self.owner = {"Authorization": f"Bearer {got.json()['token']}"}
+
+    async def let(self, user_id: str, **what: bool) -> httpx.Response:
+        """Sets what someone may do, as the owner."""
+        body = {"login": f"user{user_id}", "upload": False, "cats": False, "moderate": False, "comment": True, **what}
+        return await self.http.put(f"/api/v2/people/{user_id}", headers=self.owner, json=body)
+
+    async def as_viewer(self) -> dict[str, str]:
+        self.auth.codes["viewer-code"] = VIEWER
+        got = await self.http.post("/api/v2/session", json={"code": "viewer-code"})
+        return {"Authorization": f"Bearer {got.json()['token']}"}
 
     async def upload(self, data: bytes | None = None, **fields: Any) -> httpx.Response:
         files = {"file": ("cat.jpg", data if data is not None else jpeg(), "image/jpeg")}
@@ -134,7 +153,7 @@ def code(resp: httpx.Response) -> tuple[int, str]:
 
 @pytest.fixture
 async def g(engine: AsyncEngine, tmp_path: Path) -> AsyncIterator[Gallery]:
-    names = ", ".join(t.name for t in metadata.sorted_tables)
+    names = ", ".join([*(t.name for t in metadata.sorted_tables), "audit_log"])
     async with engine.begin() as conn:
         await conn.execute(text(f"TRUNCATE {names} RESTART IDENTITY CASCADE"))
     settings = Settings(

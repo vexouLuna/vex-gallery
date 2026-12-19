@@ -11,6 +11,7 @@ from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     Column,
     Date,
     DateTime,
@@ -39,6 +40,7 @@ photos = Table(
     Column("width", Integer, nullable=False),
     Column("height", Integer, nullable=False),
     Column("created_at", DateTime(timezone=True), nullable=False),
+    Column("added_by", Text),  # a Twitch user id; null: the owner, from before others could upload
     Index("photos_taken_on", "taken_on", "id"),
 )
 
@@ -62,6 +64,31 @@ photo_cats = Table(
     PrimaryKeyConstraint("photo_id", "cat_id"),
     Index("photo_cats_cat_id", "cat_id"),
 )
+
+
+# What people other than the owners may do. Someone without a row may comment, and nothing else here.
+people = Table(
+    "people",
+    metadata,
+    Column("id", Text, primary_key=True),  # the Twitch user id
+    Column("login", Text, nullable=False),
+    Column("upload", Boolean, nullable=False),
+    Column("cats", Boolean, nullable=False),
+    Column("moderate", Boolean, nullable=False),
+    Column("comment", Boolean, nullable=False),  # vex-auth has the same list, and is what refuses a comment
+    Column("updated_at", DateTime(timezone=True), nullable=False),
+)
+
+# The Twitch names of those who change things here, as of their last pass: photos show who added them.
+names = Table(
+    "names",
+    metadata,
+    Column("id", Text, primary_key=True),
+    Column("login", Text, nullable=False),
+    Column("display_name", Text, nullable=False),
+)
+
+# `audit_log` is vex-platform's (vex_platform.audit).
 
 
 def alembic_config(url: str) -> Config:

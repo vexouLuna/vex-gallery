@@ -115,14 +115,20 @@ async def test_the_day_is_the_one_given_then_the_files_then_today(g: Gallery) ->
     assert (await g.upload(taken_on="yesterday")).status_code == 422
 
 
-async def test_only_the_owner_writes(g: Gallery) -> None:
+async def test_only_who_may_writes(g: Gallery) -> None:
     photo = await g.add()
     viewer = await g.http.post("/api/v2/session", json={"code": "viewer-code"})
-    assert code(viewer) == (403, "not_owner")
+    assert code(viewer) == (403, "not_allowed")
     assert code(await g.http.post("/api/v2/session", json={"code": "owner-code"})) == (400, "invalid_code")  # used
     token = g.owner["Authorization"].removeprefix("Bearer ")
-    user, expires, signature = token.split(".")
-    for bad in ("", "x", f"77.{expires}.{signature}", f"{user}.{int(expires) + 9999}.{signature}"):
+    user, login, expires, signature = token.split(".")
+    for bad in (
+        "",
+        "x",
+        f"{user}.{expires}.{signature}",
+        f"77.{login}.{expires}.{signature}",
+        f"{user}.{login}.{int(expires) + 9999}.{signature}",
+    ):
         g.owner = {"Authorization": f"Bearer {bad}"}
         assert code(await g.upload()) == (401, "unauthenticated")
     for method, path in (

@@ -34,8 +34,18 @@ class Counts:
     comments: int = 0
 
 
+@dataclass(frozen=True, slots=True)
+class User:
+    """A Twitch user."""
+
+    id: str
+    login: str
+    display_name: str = ""  # only from vex-auth; a pass doesn't carry it
+
+
 class Passes:
-    """`<user id>.<expiry>.<signature>`, sent as a Bearer token."""
+    """`<user id>.<login>.<expiry>.<signature>`, sent as a Bearer token. It says who; what they may do is
+    looked up each time."""
 
     def __init__(self, secret: str, now: Callable[[], float] = time.time) -> None:
         # Its own key, so nothing else ever signed with the secret could pass for one.
@@ -45,18 +55,19 @@ class Passes:
     def _sign(self, body: str) -> str:
         return hmac.new(self._key, body.encode(), hashlib.sha256).hexdigest()
 
-    def issue(self, user_id: str) -> tuple[str, int]:
+    def issue(self, user: User) -> tuple[str, int]:
         expires = int(self._now()) + PASS_SECONDS
-        body = f"{user_id}.{expires}"
+        body = f"{user.id}.{user.login}.{expires}"
         return f"{body}.{self._sign(body)}", expires
 
-    def read(self, value: str) -> str | None:
-        """The user id, unless the pass is made up or has run out."""
+    def read(self, value: str) -> User | None:
+        """The user, unless the pass is made up or has run out."""
         body, _, signature = value.rpartition(".")
         if not hmac.compare_digest(signature.encode(), self._sign(body).encode()):
             return None
-        user_id, _, expires = body.partition(".")
-        return user_id if int(expires) > self._now() else None
+        user_id, _, rest = body.partition(".")
+        login, _, expires = rest.partition(".")  # one from before passes had a login has no expiry here
+        return User(user_id, login) if expires and int(expires) > self._now() else None
 
 
 class VexAuth:
@@ -88,14 +99,15 @@ class VexAuth:
         except httpx.HTTPError as exc:
             raise AuthError(f"vex-auth unreachable: {type(exc).__name__}") from exc
 
-    async def redeem(self, code: str) -> str | None:
-        """The Twitch id of the user behind a one-time code; None if the code is no good."""
+    async def redeem(self, code: str) -> User | None:
+        """The user behind a one-time code; None if the code is no good."""
         resp = await self._call("POST", "/v2/token", json={"code": code, "redirect_uri": self._redirect_uri})
         if resp.status_code == 400:
             return None
         if resp.status_code != 200:
             raise AuthError(f"vex-auth answered {resp.status_code} to a code")
-        return str(resp.json()["user"]["id"])
+        user = resp.json()["user"]
+        return User(str(user["id"]), str(user["login"]), str(user["display_name"]))
 
     async def counts(self) -> dict[str, Counts] | None:
         """Likes and comments by photo id, at most COUNTS_SECONDS old; a photo with none is left out. While
@@ -130,3 +142,19 @@ class VexAuth:
         resp = await self._call("DELETE", f"/v2/social/{self._site}/{photo_id}")
         if resp.status_code != 204:
             raise AuthError(f"vex-auth answered {resp.status_code} to clearing a photo")
+
+    async def set_commenting(self, user_id: str, allowed: bool) -> None:
+        """Whether they may comment on the site. What they wrote stays."""
+        method = "DELETE" if allowed else "PUT"
+        resp = await self._call(method, f"/v2/social/{self._site}/blocks/{user_id}")
+        if resp.status_code != 204:
+            raise AuthError(f"vex-auth answered {resp.status_code} to a block")
+
+    async def remove_comment(self, comment_id: int) -> str | None:
+        """Deletes it. The id of the photo it was on; None if there is no such comment."""
+        resp = await self._call("DELETE", f"/v2/social/{self._site}/comments/{comment_id}")
+        if resp.status_code == 404:
+            return None
+        if resp.status_code != 200:
+            raise AuthError(f"vex-auth answered {resp.status_code} to removing a comment")
+        return str(resp.json()["item"])

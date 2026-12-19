@@ -55,6 +55,11 @@ class Settings(BaseSettings):
     def owners(self) -> frozenset[str]:
         return frozenset(i.strip() for i in self.owner_ids.split(",") if i.strip())
 
+    @property
+    def first_owner(self) -> str:
+        """Who added the photos from before that was kept."""
+        return self.owner_ids.split(",")[0].strip()
+
     @cached_property
     def tz(self) -> ZoneInfo:
         return ZoneInfo(self.timezone)

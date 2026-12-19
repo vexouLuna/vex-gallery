@@ -7,8 +7,15 @@ Anyone:
   GET  /photos/{file}                           the pictures themselves
   GET  /p/{id}, /cats/{slug}                    the site's index.html with that page's link preview
 
-The owners (GALLERY_OWNER_IDS), with the pass POST /api/v2/session {code} gives as a Bearer token:
-  POST, PATCH and DELETE on photos and cats
+  GET  /api/v2/access/{twitch id}               what that person may do
+
+With the pass POST /api/v2/session {code} gives as a Bearer token. The owners (GALLERY_OWNER_IDS) may do all of it,
+others what their row in `people` says:
+  POST /api/v2/photos, PATCH and DELETE on one  "upload", and only their own
+  POST and PATCH on cats                        "cats"; DELETE is the owners'
+  GET  /api/v2/people, PUT on one               "moderate", who can only change who may comment
+  DELETE /api/v2/comments/{id}                  "moderate"
+  GET  /api/v2/audit                            the owners'
 
 JSON follows .conventions/API.md, through vex_platform.api. Likes and comments are vex-auth's: the site reads and
 writes them there, and this service only asks it for their counts.
@@ -19,10 +26,11 @@ import re
 import secrets
 import time
 import unicodedata
-from collections.abc import AsyncIterator, Callable, Iterable
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 import httpx
 import structlog
@@ -31,6 +39,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import AfterValidator, Field
 from sqlalchemy import delete, func, insert, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import distinct_on
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from starlette.datastructures import UploadFile
@@ -46,12 +55,15 @@ from vex_platform.api import (
     encode_cursor,
     install_error_handlers,
 )
+from vex_platform.audit import Actor, AuditEntry, target
+from vex_platform.audit.router import AuditRefusalsMiddleware, audit_router
+from vex_platform.audit.sqlalchemy import record
 from vex_platform.embeds import Embed, EmbedImage, with_embed
 
 from vex_gallery import __version__, born, images
-from vex_gallery.auth import AuthError, Counts, Passes, VexAuth
+from vex_gallery.auth import AuthError, Counts, Passes, User, VexAuth
 from vex_gallery.config import Settings
-from vex_gallery.db import cats, photo_cats, photos
+from vex_gallery.db import cats, names, people, photo_cats, photos
 from vex_gallery.order import Entry, Sort, is_key, page
 
 log = structlog.get_logger(__name__)
@@ -84,6 +96,10 @@ Name = Annotated[str, AfterValidator(clean), AfterValidator(lambda v: " ".join(v
 Slug = Annotated[str, Field(pattern=SLUG_PATTERN, max_length=SLUG_MAX)]
 Id = Annotated[int, Field(ge=1, le=BIGINT_MAX)]
 PathId = Annotated[int, Path(ge=1, le=BIGINT_MAX)]
+TwitchId = Annotated[str, Path(pattern=r"^[0-9]{1,20}$")]
+
+# What someone with no row in `people` may do.
+ANYONE = {"upload": False, "cats": False, "moderate": False, "comment": True}
 
 
 # ── models ────────────────────────────────────────────────────────────────────
@@ -102,6 +118,12 @@ class CatRef(ApiModel):
     name: str
 
 
+class Uploader(ApiModel):
+    id: str = Field(description="Twitch user id")
+    login: str
+    display_name: str
+
+
 class Photo(Picture):
     id: int
     text: str
@@ -109,7 +131,8 @@ class Photo(Picture):
     cats: list[CatRef]
     likes: int | None = Field(description="Up to 15 seconds old; null while vex-auth can't be asked")
     comments: int | None
-    created_at: UtcDatetime
+    created_at: UtcDatetime = Field(description="When it was uploaded")
+    added_by: Uploader | None = Field(description="Null until their name is known")
 
 
 class PhotoDetail(Photo):
@@ -128,6 +151,31 @@ class Cat(CatRef):
 
 class CatPage(ApiModel):
     items: list[Cat]
+    next_cursor: None = None
+
+
+class Access(ApiModel):
+    upload: bool = Field(description="Add photos, and edit and delete their own")
+    cats: bool = Field(description="Add and edit cats")
+    moderate: bool = Field(description="Delete comments, and say who may comment")
+    owner: bool = Field(description="All of it, with anyone's photos, and who may do what")
+
+
+class PersonIn(ApiModel):
+    login: str = Field(pattern=r"^[A-Za-z0-9_]{1,25}$", description="Their Twitch name, to show")
+    upload: bool
+    cats: bool
+    moderate: bool
+    comment: bool = Field(description="False: they can't comment")
+
+
+class Person(PersonIn):
+    id: str
+    updated_at: UtcDatetime
+
+
+class PersonPage(ApiModel):
+    items: list[Person]
     next_cursor: None = None
 
 
@@ -166,6 +214,28 @@ class Health(ApiModel):
     version: str
 
 
+@dataclass(frozen=True, slots=True)
+class Caller:
+    """Whoever sent a request with a pass, and the audit rows of what they do with it."""
+
+    user: User
+    access: Access
+    actor: Actor
+    request_id: str
+
+    async def did(self, conn: AsyncConnection, action: str, on: str, **what: Any) -> None:
+        await record(conn, AuditEntry(action, self.actor, on, request_id=self.request_id, **what))
+
+    async def changed(
+        self, conn: AsyncConnection, action: str, on: str, old: dict[str, Any], new: dict[str, Any], **about: Any
+    ) -> None:
+        """Only what differs, and `about` with it; no row when nothing does."""
+        keys = [k for k in new if new[k] != old[k]]
+        if keys:
+            after = {**about, **{k: new[k] for k in keys}}
+            await self.did(conn, action, on, before={k: old[k] for k in keys}, after=after)
+
+
 # ── the service ───────────────────────────────────────────────────────────────
 
 
@@ -176,6 +246,15 @@ def invalid(loc: list[str], message: str) -> ApiError:
 
 def shown_day(day: date) -> str:
     return f"{day:%B} {day.day}, {day.year}"
+
+
+def photo_facts(photo: Photo) -> dict[str, Any]:
+    """The photo, for the audit log."""
+    return {"text": photo.text, "taken_on": photo.taken_on, "cats": [c.name for c in photo.cats]}
+
+
+def cat_facts(cat: Cat) -> dict[str, Any]:
+    return dict(cat.model_dump(include={"name", "slug", "born", "description", "portrait_id"}))
 
 
 def counted(counts: Counts) -> list[str]:
@@ -221,6 +300,12 @@ def create_app(
 
     app = FastAPI(title="vex-gallery", version=__version__, lifespan=lifespan)
     install_error_handlers(app)
+
+    async def write_audit(entry: AuditEntry) -> None:
+        async with db.begin() as conn:
+            await record(conn, entry)
+
+    app.add_middleware(AuditRefusalsMiddleware, write=write_audit)
     app.add_middleware(RequestIdMiddleware)
 
     # ── dependencies ──────────────────────────────────────────────────────────
@@ -237,16 +322,37 @@ def create_app(
     ReadConn = Annotated[AsyncConnection, Depends(reading, scope="function")]  # noqa: N806
     WriteConn = Annotated[AsyncConnection, Depends(writing, scope="function")]  # noqa: N806
 
-    async def owner(request: Request) -> str:
-        scheme, _, value = request.headers.get("authorization", "").partition(" ")
-        user_id = passes.read(value) if scheme.lower() == "bearer" else None
-        if user_id is None:
-            raise ApiError(401, "unauthenticated", "Sign in to upload or edit.")
-        if user_id not in settings.owners:
-            raise ApiError(403, "not_owner", "Only the owner can do that.")
-        return user_id
+    async def access_of(user_id: str) -> Access:
+        if user_id in settings.owners:
+            return Access(upload=True, cats=True, moderate=True, owner=True)
+        async with db.connect() as conn:
+            row = (await conn.execute(select(people).where(people.c.id == user_id))).first()
+        if row is None:
+            return Access(upload=False, cats=False, moderate=False, owner=False)
+        return Access(upload=row.upload, cats=row.cats, moderate=row.moderate, owner=False)
 
-    owners_only = [Depends(owner)]
+    def may(what: Literal["upload", "cats", "moderate", "owner"]) -> Callable[[Request], Awaitable[Caller]]:
+        async def guard(request: Request) -> Caller:
+            scheme, _, value = request.headers.get("authorization", "").partition(" ")
+            user = passes.read(value) if scheme.lower() == "bearer" else None
+            if user is None:
+                raise ApiError(401, "unauthenticated", "Sign in to do that.")
+            actor = request.state.actor = Actor("user", user.id, user.login, "web")
+            access = await access_of(user.id)
+            if not getattr(access, what):
+                raise ApiError(403, "not_allowed", "You aren't allowed to do that.")
+            return Caller(user, access, actor, request.state.request_id)
+
+        return guard
+
+    PhotoKeeper = Annotated[Caller, Depends(may("upload"))]  # noqa: N806
+    CatKeeper = Annotated[Caller, Depends(may("cats"))]  # noqa: N806
+    Moderator = Annotated[Caller, Depends(may("moderate"))]  # noqa: N806
+    Owner = Annotated[Caller, Depends(may("owner"))]  # noqa: N806
+
+    def check_theirs(who: Caller, added_by: str | None) -> None:
+        if not who.access.owner and added_by != who.user.id:
+            raise ApiError(403, "not_yours", "That photo was added by someone else.")
 
     # ── shapes ────────────────────────────────────────────────────────────────
 
@@ -274,6 +380,8 @@ def create_app(
         """The photos in the order of `ids`, without any that don't exist."""
         rows = {r.id: r for r in await conn.execute(select(photos).where(photos.c.id.in_(ids)))}
         tagged = await cats_in(conn, rows)
+        by = {r.added_by or settings.first_owner for r in rows.values()}
+        uploaders = {r.id: Uploader(**r._mapping) for r in await conn.execute(select(names).where(names.c.id.in_(by)))}
         out = []
         for i in ids:
             if (row := rows.get(i)) is None:
@@ -288,6 +396,7 @@ def create_app(
                     likes=count.likes if count else None,
                     comments=count.comments if count else None,
                     created_at=row.created_at,
+                    added_by=uploaders.get(row.added_by or settings.first_owner),
                     **picture(row),
                 )
             )
@@ -444,9 +553,15 @@ def create_app(
             older_id=await conn.scalar(older),
         )
 
-    # ── the owner's side ──────────────────────────────────────────────────────
+    # ── with a pass ───────────────────────────────────────────────────────────
+    # A change and its audit row land in one transaction.
 
-    @app.post("/api/v2/session", tags=["owner"])
+    @app.get("/api/v2/access/{user_id}", tags=["people"])
+    async def access_get(user_id: TwitchId) -> Access:
+        """So the site knows which buttons to show. Public, so it leaves out whether they may comment."""
+        return await access_of(user_id)
+
+    @app.post("/api/v2/session", tags=["people"])
     async def session(body: SessionIn) -> SessionOut:
         """A pass to upload and edit, for a one-time code from vex-auth's `POST /v2/codes`."""
         now = time.monotonic()
@@ -455,19 +570,25 @@ def create_app(
             raise ApiError(429, "rate_limited", "Too many sign-ins. Wait a minute, then try again.")
         tried.append(now)
         try:
-            user_id = await vex_auth.redeem(body.code)
+            user = await vex_auth.redeem(body.code)
         except AuthError as exc:
             log.warning("session.failed", error=str(exc))
             raise ApiError(503, "unavailable", "The sign-in service can't be reached. Try again.") from None
-        if user_id is None:
+        if user is None:
             raise ApiError(400, "invalid_code", "The code is unknown, expired or already used.")
-        if user_id not in settings.owners:
-            raise ApiError(403, "not_owner", "Only the owner can do that.")
-        token, expires = passes.issue(user_id)
+        access = await access_of(user.id)
+        if not (access.upload or access.cats or access.moderate):
+            raise ApiError(403, "not_allowed", "You aren't allowed to do that.")
+        named = {"login": user.login, "display_name": user.display_name}
+        async with db.begin() as conn:
+            await conn.execute(
+                pg_insert(names).values(id=user.id, **named).on_conflict_do_update(index_elements=["id"], set_=named)
+            )
+        token, expires = passes.issue(user)
         return SessionOut(token=token, expires_at=datetime.fromtimestamp(expires, UTC))
 
-    @app.post("/api/v2/photos", status_code=201, dependencies=owners_only, tags=["owner"])
-    async def photo_upload(request: Request) -> Photo:
+    @app.post("/api/v2/photos", status_code=201, tags=["photos"])
+    async def photo_upload(request: Request, who: PhotoKeeper) -> Photo:
         """A multipart form: `file` (JPEG, PNG or WebP), and optionally `text`, `taken_on` (YYYY-MM-DD) and
         `cats` (a cat's id; repeat it for more). With no `taken_on`, the day the file says it was taken, else
         today."""
@@ -512,40 +633,51 @@ def create_app(
                         width=saved.width,
                         height=saved.height,
                         created_at=clock(),
+                        added_by=who.user.id,
                     )
                     .returning(photos.c.id)
                 )
                 assert photo_id is not None
                 await tag(conn, photo_id, cat_ids)
                 photo = await one_photo(conn, photo_id, {})
+                await who.did(conn, "photo.create", target("photo", photo_id), after=photo_facts(photo))
         except BaseException:
             images.delete(folder, saved.key)
             raise
         log.info("photo.added", photo=photo_id)
         return photo
 
-    @app.patch("/api/v2/photos/{photo_id}", dependencies=owners_only, tags=["owner"])
-    async def photo_edit(photo_id: PathId, body: PhotoPatch, conn: WriteConn) -> Photo:
+    @app.patch("/api/v2/photos/{photo_id}", tags=["photos"])
+    async def photo_edit(photo_id: PathId, body: PhotoPatch, who: PhotoKeeper, conn: WriteConn) -> Photo:
         """Changes the fields sent and leaves the rest."""
         changes: dict[str, Any] = body.model_dump(exclude_unset=True, exclude={"cats"})
         if "taken_on" in changes:
             check_day(body.taken_on)
-        if await conn.scalar(select(photos.c.id).where(photos.c.id == photo_id).with_for_update()) is None:
+        row = (await conn.execute(select(photos.c.added_by).where(photos.c.id == photo_id).with_for_update())).first()
+        if row is None:
             raise ApiError(404, "not_found", "There is no such photo.")
+        check_theirs(who, row.added_by)
+        old = photo_facts(await one_photo(conn, photo_id, {}))
         if changes:
             await conn.execute(update(photos).where(photos.c.id == photo_id).values(**changes))
         if "cats" in body.model_fields_set:
             await tag(conn, photo_id, body.cats)
-        return await one_photo(conn, photo_id, await vex_auth.counts())
+        photo = await one_photo(conn, photo_id, await vex_auth.counts())
+        await who.changed(conn, "photo.update", target("photo", photo_id), old, photo_facts(photo))
+        return photo
 
-    @app.delete("/api/v2/photos/{photo_id}", status_code=204, dependencies=owners_only, tags=["owner"])
-    async def photo_delete(photo_id: PathId) -> None:
+    @app.delete("/api/v2/photos/{photo_id}", status_code=204, tags=["photos"])
+    async def photo_delete(photo_id: PathId, who: PhotoKeeper) -> None:
         """The picture, its likes and its comments. Copies already cached last up to a day."""
         async with db.begin() as conn:
-            key = await conn.scalar(delete(photos).where(photos.c.id == photo_id).returning(photos.c.key))
-        if key is None:
-            raise ApiError(404, "not_found", "There is no such photo.")
-        images.delete(folder, key)
+            row = (await conn.execute(select(photos).where(photos.c.id == photo_id).with_for_update())).first()
+            if row is None:
+                raise ApiError(404, "not_found", "There is no such photo.")
+            check_theirs(who, row.added_by)
+            old = photo_facts(await one_photo(conn, photo_id, {}))
+            await conn.execute(delete(photos).where(photos.c.id == photo_id))
+            await who.did(conn, "photo.delete", target("photo", photo_id), before=old)
+        images.delete(folder, row.key)
         log.info("photo.deleted", photo=photo_id)
         try:
             await vex_auth.clear(photo_id)
@@ -565,8 +697,8 @@ def create_app(
 
     taken = ApiError(409, "slug_taken", "Another cat has that address.")
 
-    @app.post("/api/v2/cats", status_code=201, dependencies=owners_only, tags=["owner"])
-    async def cat_add(body: CatIn, conn: WriteConn) -> Cat:
+    @app.post("/api/v2/cats", status_code=201, tags=["cats"])
+    async def cat_add(body: CatIn, who: CatKeeper, conn: WriteConn) -> Cat:
         slug = body.slug or slugify(body.name)
         if not slug:
             raise invalid(["body", "slug"], "this name needs an address in Latin letters or digits")
@@ -582,16 +714,19 @@ def create_app(
             )
         except IntegrityError:
             raise taken from None
-        return await one_cat(conn, slug)
+        cat = await one_cat(conn, slug)
+        await who.did(conn, "cat.create", target("cat", slug), after=cat_facts(cat))
+        return cat
 
-    @app.patch("/api/v2/cats/{slug}", dependencies=owners_only, tags=["owner"])
-    async def cat_edit(slug: str, body: CatPatch, conn: WriteConn) -> Cat:
+    @app.patch("/api/v2/cats/{slug}", tags=["cats"])
+    async def cat_edit(slug: str, body: CatPatch, who: CatKeeper, conn: WriteConn) -> Cat:
         """Changes the fields sent. A new name keeps the address, so shared links go on working; send `slug`
         to change it too."""
         changes: dict[str, Any] = body.model_dump(exclude_unset=True)
         cat_id = await conn.scalar(select(cats.c.id).where(cats.c.slug == slug).with_for_update())
         if cat_id is None:
             raise ApiError(404, "not_found", "There is no such cat.")
+        old = cat_facts(await one_cat(conn, slug))
         if "born" in changes:
             changes["born"] = check_born(body.born)
         if body.portrait_id is not None:
@@ -603,13 +738,78 @@ def create_app(
                 await conn.execute(update(cats).where(cats.c.id == cat_id).values(**changes))
             except IntegrityError:
                 raise taken from None
-        return await one_cat(conn, changes.get("slug", slug))
+        cat = await one_cat(conn, changes.get("slug", slug))
+        await who.changed(conn, "cat.update", target("cat", slug), old, cat_facts(cat))
+        return cat
 
-    @app.delete("/api/v2/cats/{slug}", status_code=204, dependencies=owners_only, tags=["owner"])
-    async def cat_delete(slug: str, conn: WriteConn) -> None:
+    @app.delete("/api/v2/cats/{slug}", status_code=204, tags=["cats"])
+    async def cat_delete(slug: str, who: Owner, conn: WriteConn) -> None:
         """The cat and its tags. Its photos stay."""
-        if (await conn.execute(delete(cats).where(cats.c.slug == slug))).rowcount == 0:
-            raise ApiError(404, "not_found", "There is no such cat.")
+        old = cat_facts(await one_cat(conn, slug))
+        await conn.execute(delete(cats).where(cats.c.slug == slug))
+        await who.did(conn, "cat.delete", target("cat", slug), before=old)
+
+    # ── people, comments and the audit log ────────────────────────────────────
+
+    auth_down = ApiError(503, "unavailable", "The sign-in service can't be reached, so nothing was changed. Try again.")
+
+    @app.get("/api/v2/people", tags=["people"])
+    async def people_index(_: Moderator, conn: ReadConn) -> PersonPage:
+        """Everyone who may do more, or less, than anyone can. The owners aren't listed."""
+        rows = await conn.execute(select(people).order_by(people.c.login, people.c.id))
+        return PersonPage(items=[Person(**r._mapping) for r in rows])
+
+    @app.put("/api/v2/people/{user_id}", tags=["people"])
+    async def person_put(user_id: TwitchId, body: PersonIn, who: Moderator, conn: WriteConn) -> Person:
+        """Sets all of it. Someone who may do just what anyone can is no longer listed."""
+        if user_id in settings.owners:
+            raise ApiError(403, "is_owner", "The owner can always do everything.")
+        # One change at a time, so a moderator can't put back what an owner is taking away.
+        await conn.execute(text("LOCK TABLE people IN SHARE ROW EXCLUSIVE MODE"))
+        row = (await conn.execute(select(people).where(people.c.id == user_id))).first()
+        old = {k: getattr(row, k) for k in ANYONE} if row else ANYONE
+        new = body.model_dump(include=set(ANYONE))
+        if not who.access.owner:
+            if {**new, "comment": old["comment"]} != old:
+                raise ApiError(403, "not_allowed", "Only the owner can change that.")
+            if old["moderate"]:
+                raise ApiError(403, "not_allowed", "Only the owner can change a moderator.")
+        values = {"login": body.login.lower(), **new, "updated_at": clock()}
+        if new == ANYONE:
+            await conn.execute(delete(people).where(people.c.id == user_id))
+        else:
+            await conn.execute(
+                pg_insert(people).values(id=user_id, **values).on_conflict_do_update(index_elements=["id"], set_=values)
+            )
+        await who.changed(conn, "person.update", target("person", user_id), old, new, login=values["login"])
+        if new["comment"] != old["comment"]:
+            # Last, so a failure here undoes the rest.
+            try:
+                await vex_auth.set_commenting(user_id, new["comment"])
+            except AuthError as exc:
+                log.warning("person.block_failed", error=str(exc))
+                raise auth_down from None
+        return Person(id=user_id, **values)
+
+    @app.delete("/api/v2/comments/{comment_id}", status_code=204, tags=["people"])
+    async def comment_delete(comment_id: PathId, who: Moderator) -> None:
+        try:
+            photo_id = await vex_auth.remove_comment(comment_id)
+        except AuthError as exc:
+            log.warning("comment.delete_failed", error=str(exc))
+            raise auth_down from None
+        if photo_id is None:
+            raise ApiError(404, "not_found", "There is no such comment.")
+        # Whose it was isn't kept: vex-auth's "forget me" couldn't take it out of here.
+        async with db.begin() as conn:
+            await who.did(conn, "comment.delete", target("comment", comment_id), detail={"photo": photo_id})
+
+    @asynccontextmanager
+    async def raw_connection() -> AsyncIterator[Any]:
+        async with db.connect() as conn:
+            yield (await conn.get_raw_connection()).driver_connection
+
+    app.include_router(audit_router(raw_connection, may("owner")), prefix="/api/v2")
 
     # ── pictures and pages ────────────────────────────────────────────────────
 
