@@ -1,0 +1,50 @@
+# The service, its database and the migrate step, for running it anywhere. Settings come from .env
+# (see .env.example) and secrets from secrets/ (see secrets.example/); gallery_database_url should point at
+# the `db` service below.
+services:
+  db:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: vex_gallery
+      POSTGRES_PASSWORD_FILE: /run/secrets/gallery_db_password
+      POSTGRES_DB: vex_gallery
+    secrets: [gallery_db_password]
+    volumes:
+      - db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U vex_gallery"]
+      interval: 5s
+      retries: 10
+    restart: unless-stopped
+
+  # Migrations are their own step: it runs to completion before the service starts.
+  migrate:
+    image: ${GALLERY_IMAGE:-ghcr.io/vexouluna/vex-gallery:main}
+    command: ["db", "upgrade"]
+    env_file: .env
+    secrets: [gallery_database_url]
+    depends_on:
+      db:
+        condition: service_healthy
+
+  gallery:
+    image: ${GALLERY_IMAGE:-ghcr.io/vexouluna/vex-gallery:main}
+    env_file: .env
+    secrets: [gallery_database_url, gallery_auth_client_secret]
+    volumes:
+      - photos:/data
+    ports:
+      - "127.0.0.1:8091:8091"
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    restart: unless-stopped
+
+volumes:
+  db:
+  photos: # the only copy of the pictures: back it up together with the database
+
+secrets:
+  gallery_db_password: { file: ./secrets/gallery_db_password }
+  gallery_database_url: { file: ./secrets/gallery_database_url }
+  gallery_auth_client_secret: { file: ./secrets/gallery_auth_client_secret }

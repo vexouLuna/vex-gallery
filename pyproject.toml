@@ -1,0 +1,61 @@
+[project]
+name = "vex-gallery"
+version = "0.1.0"
+description = "The cat pictures: uploads, cats, dates, sorting and link previews"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.13"
+dependencies = [
+  "fastapi>=0.143.3",
+  "uvicorn[standard]>=0.54.0",
+  "sqlalchemy[asyncio]>=2.1.5",
+  "psycopg[binary]>=3.3.6",
+  "alembic>=1.20.0",
+  "pydantic-settings>=2.16.0",
+  "httpx>=0.28.1",
+  "pillow>=12.0.0",
+  "python-multipart>=0.0.20",
+  "structlog>=26.1.0",
+  "tzdata>=2025.2", # the slim image has no time zones of its own
+  # API conventions and link previews. A tarball, since the image has no git.
+  "vex-platform @ https://github.com/vexouLuna/vex-platform/archive/refs/tags/v0.13.0.tar.gz",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=9.1.1", "pytest-asyncio>=1.4.0", "ruff>=0.17.1", "mypy>=2.4.0"]
+
+[project.scripts]
+vex-gallery = "vex_gallery.__main__:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vex_gallery"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
+testpaths = ["tests"]
+
+[tool.uv]
+required-version = ">=0.5"
+
+[tool.ruff]
+extend = ".conventions/ruff.toml"
+
+[tool.mypy]
+files = ["src", "tests"]
+python_version = "3.13"
+strict = true
+ignore_missing_imports = true
+
+[[tool.mypy.overrides]]
+# vex-platform ships no py.typed, so ApiModel is Any to mypy.
+module = "vex_gallery.app"
+disallow_subclassing_any = false
