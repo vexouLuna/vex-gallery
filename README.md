@@ -24,7 +24,8 @@ and comments each photo has.
   "3 years, 2 months", or "about 3 years" from a year alone.
 - **Who may do what:** the Twitch users in `GALLERY_OWNER_IDS` may do everything. They can let others add photos (and
   edit or delete their own), add and edit cats, or moderate: delete comments and say who may comment. Anyone who signs
-  in may comment until they are blocked; vex-auth enforces that.
+  in may comment until they are blocked. vex-auth keeps the list, which vexoul.net's permissions page changes too;
+  a change there counts here within 10 seconds. While vex-auth can't be asked, only the owners can change anything.
 - **Passes:** to change anything, the site asks vex-auth for a one-time code
   (`POST /v2/codes {client_id}`), and trades it at `POST /api/v2/session` for a pass that lasts an hour. The pass is
   signed, not stored, so signing out does not end it early. What its user may do is looked up on every request.
@@ -50,7 +51,7 @@ JSON follows [`.conventions/API.md`](.conventions/API.md); `/docs` has every fie
 | `POST /api/v2/photos` | `upload`. A form with `file`, `text`, `taken_on`, and `cats` (an id, repeated). One photo a request |
 | `PATCH`, `DELETE /api/v2/photos/{id}` | `upload` for their own photos, or the owner. Deleting also clears its likes and comments |
 | `POST /api/v2/cats`, `PATCH`, `DELETE /api/v2/cats/{slug}` | `cats`; deleting is the owner's. Deleting a cat keeps its photos |
-| `GET /api/v2/people`, `PUT /api/v2/people/{twitch id}` | `moderate`, who can only change `comment`. `{login, upload, cats, moderate, comment}`; all of it is set at once |
+| `GET /api/v2/people`, `PUT /api/v2/people/{twitch id}` | `moderate`, who can only change `comment`. `{login, upload, cats, moderate, comment}`; all of it is set at once. The list also has the `owners`, whom nobody can change |
 | `DELETE /api/v2/comments/{id}` | `moderate` |
 | `GET /api/v2/audit` | Owner. Newest first; filters `action`, `target`, `actor`, `outcome` |
 | `GET /photos/{file}` | The pictures |

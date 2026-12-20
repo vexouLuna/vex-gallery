@@ -21,6 +21,7 @@ log = structlog.get_logger(__name__)
 
 PASS_SECONDS = 3600
 COUNTS_SECONDS = 15  # how old the likes and comment counts may be
+PEOPLE_SECONDS = 10  # and who may do what: a change on vexoul.net's permissions page takes this long
 TIMEOUT_S = 5
 
 
@@ -41,6 +42,16 @@ class User:
     id: str
     login: str
     display_name: str = ""  # only from vex-auth; a pass doesn't carry it
+
+
+@dataclass(frozen=True, slots=True)
+class Person:
+    """Someone who may do more than others here, or may not comment."""
+
+    id: str
+    login: str | None
+    permissions: frozenset[str] = frozenset()
+    comment: bool = True
 
 
 class Passes:
@@ -89,6 +100,9 @@ class VexAuth:
         self._counts: dict[str, Counts] | None = None
         self._asked_at = float("-inf")
         self._lock = asyncio.Lock()
+        self._people: dict[str, Person] | None = None
+        self._people_at = float("-inf")
+        self._people_lock = asyncio.Lock()
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -143,12 +157,37 @@ class VexAuth:
         if resp.status_code != 204:
             raise AuthError(f"vex-auth answered {resp.status_code} to clearing a photo")
 
-    async def set_commenting(self, user_id: str, allowed: bool) -> None:
-        """Whether they may comment on the site. What they wrote stays."""
-        method = "DELETE" if allowed else "PUT"
-        resp = await self._call(method, f"/v2/social/{self._site}/blocks/{user_id}")
+    async def report(self, permissions: dict[str, str], admins: list[str], people: list[dict[str, Any]]) -> None:
+        """What there is to give here, and who has it all. `people` counts only the first time vex-auth hears it."""
+        listed = [{"id": k, "label": v} for k, v in permissions.items()]
+        body = {"permissions": listed, "admins": admins, "people": people}
+        resp = await self._call("PUT", "/v2/service", json=body)
         if resp.status_code != 204:
-            raise AuthError(f"vex-auth answered {resp.status_code} to a block")
+            raise AuthError(f"vex-auth answered {resp.status_code} to the permissions")
+
+    async def people(self, *, fresh: bool = False) -> dict[str, Person]:
+        """Everyone with a permission here or kept from commenting, by id. Never older than PEOPLE_SECONDS: while
+        vex-auth doesn't answer this raises, rather than go on with what someone may have lost."""
+        async with self._people_lock:
+            if fresh or self._clock() - self._people_at >= PEOPLE_SECONDS:
+                self._people, self._people_at = None, self._clock()
+                resp = await self._call("GET", "/v2/service/people")
+                if resp.status_code == 200:
+                    self._people = {
+                        p["id"]: Person(p["id"], p["login"], frozenset(p["permissions"]), p["comment"])
+                        for p in resp.json()["items"]
+                    }
+            if self._people is None:
+                raise AuthError("vex-auth didn't say who may do what")
+            return self._people
+
+    async def set_person(self, user_id: str, login: str, permissions: list[str] | None, comment: bool, by: str) -> None:
+        """`permissions` None leaves those as they are."""
+        body = {"login": login, "permissions": permissions, "comment": comment, "by": by}
+        resp = await self._call("PUT", f"/v2/service/people/{user_id}", json=body)
+        self._people_at = float("-inf")
+        if resp.status_code != 204:
+            raise AuthError(f"vex-auth answered {resp.status_code} to a change of permissions")
 
     async def remove_comment(self, comment_id: int) -> str | None:
         """Deletes it. The id of the photo it was on; None if there is no such comment."""

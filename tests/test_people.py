@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import insert, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from tests.conftest import OWNER, VIEWER, Gallery, code, jpeg
+from vex_gallery.db import people
 
 
 async def audit(g: Gallery, query: str = "") -> list[dict[str, Any]]:
@@ -29,6 +31,8 @@ async def test_access(g: Gallery) -> None:
     assert await access(g) == {**nothing, "upload": True}
     listed = (await g.http.get("/api/v2/people", headers=g.owner)).json()["items"]
     assert [(p["id"], p["login"], p["upload"]) for p in listed] == [(VIEWER, "user77", True)]
+    owners = (await g.http.get("/api/v2/people", headers=g.owner)).json()["owners"]
+    assert owners == [{"id": "1", "login": None}, {"id": OWNER, "login": "user38"}]
     await g.let(VIEWER)  # the same as anyone: off the list
     assert (await g.http.get("/api/v2/people", headers=g.owner)).json()["items"] == []
     assert code(await g.let(OWNER)) == (403, "is_owner")
@@ -82,17 +86,18 @@ async def test_a_moderator(g: Gallery) -> None:
         return (await g.http.put(f"/api/v2/people/{who}", headers=theirs, json={**blocked, **what})).status_code
 
     assert await put("9") == 200
-    assert g.auth.blocked == {"9"}
+    assert g.blocked == {"9"}
     assert await put("6", upload=True) == 200
+    assert g.auth.changes[-1]["permissions"] is None  # so it can't give back what was just taken away
     assert await put("9", comment=True) == 200
-    assert g.auth.blocked == {"6"}
+    assert g.blocked == {"6"}
     # Nothing else about people: not for themselves, someone new, an uploader, another moderator or the owner.
     assert await put(VIEWER, moderate=True, comment=True, upload=True) == 403
     assert await put("9", comment=True, upload=True) == 403
     assert await put("6") == 403
     assert await put("5", moderate=True) == 403
     assert await put(OWNER) == 403
-    assert g.auth.blocked == {"6"}
+    assert g.blocked == {"6"}
 
     g.auth.comments = {"12": "3"}
     assert (await g.http.delete("/api/v2/comments/12", headers=theirs)).status_code == 204
@@ -100,6 +105,42 @@ async def test_a_moderator(g: Gallery) -> None:
     (row,) = await audit(g, "action=comment.delete")
     assert (row["actor_login"], row["target"], row["detail"]) == ("user77", "comment:12", {"photo": "3"})
     assert code(await g.http.get("/api/v2/audit", headers=theirs)) == (403, "not_allowed")
+
+
+async def test_a_change_made_on_the_permissions_page(g: Gallery) -> None:
+    theirs = {"id": VIEWER, "login": "user77", "permissions": ["upload"], "comment": True}
+    g.auth.people[VIEWER] = theirs
+    g.ticks += 10
+    headers = await g.as_viewer()
+    files = {"file": ("cat.jpg", jpeg(), "image/jpeg")}
+    assert (await g.http.post("/api/v2/photos", headers=headers, files=files)).status_code == 201
+    g.auth.people.clear()
+    g.ticks += 10
+    assert code(await g.http.post("/api/v2/photos", headers=headers, files=files)) == (403, "not_allowed")
+
+
+async def test_without_vex_auth_only_the_owner_goes_on(g: Gallery) -> None:
+    await g.let(VIEWER, cats=True)
+    headers = await g.as_viewer()
+    g.auth.down = True
+    g.ticks += 10
+    assert code(await g.http.post("/api/v2/cats", headers=headers, json={"name": "A"})) == (503, "unavailable")
+    assert (await g.http.post("/api/v2/cats", headers=g.owner, json={"name": "A"})).status_code == 201
+
+
+async def test_the_report(g: Gallery, engine: AsyncEngine) -> None:
+    """At a start: what can be given, the owners, and who had what before vex-auth kept it."""
+    async with engine.begin() as conn:
+        row = {"id": VIEWER, "login": "user77", "upload": True, "cats": False, "moderate": True, "comment": True}
+        await conn.execute(insert(people).values(**row, updated_at=g.now))
+    async with g.app.router.lifespan_context(g.app):
+        async with asyncio.timeout(5):
+            while not g.auth.reports:
+                await asyncio.sleep(0.01)
+    (report,) = g.auth.reports
+    assert [p["id"] for p in report["permissions"]] == ["upload", "cats", "moderate"]
+    assert report["admins"] == ["1", OWNER]
+    assert report["people"] == [{"id": VIEWER, "login": "user77", "permissions": ["upload", "moderate"]}]
 
 
 async def test_a_block_vex_auth_did_not_take_is_not_kept(g: Gallery) -> None:

@@ -66,7 +66,7 @@ photo_cats = Table(
 )
 
 
-# What people other than the owners may do. Someone without a row may comment, and nothing else here.
+# Who could do what before vex-auth kept that. Only read, to hand it over the first time; drop it once that is done.
 people = Table(
     "people",
     metadata,
@@ -75,7 +75,7 @@ people = Table(
     Column("upload", Boolean, nullable=False),
     Column("cats", Boolean, nullable=False),
     Column("moderate", Boolean, nullable=False),
-    Column("comment", Boolean, nullable=False),  # vex-auth has the same list, and is what refuses a comment
+    Column("comment", Boolean, nullable=False),
     Column("updated_at", DateTime(timezone=True), nullable=False),
 )
 

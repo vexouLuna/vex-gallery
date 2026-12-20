@@ -14,6 +14,7 @@ from typing import Any
 import httpx
 import psycopg
 import pytest
+from fastapi import FastAPI
 from PIL import Image
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
@@ -65,7 +66,9 @@ class FakeVexAuth:
     codes: dict[str, str] = field(default_factory=lambda: {"owner-code": OWNER, "viewer-code": VIEWER})
     counts: dict[str, tuple[int, int]] = field(default_factory=dict)
     cleared: list[str] = field(default_factory=list)
-    blocked: set[str] = field(default_factory=set)
+    people: dict[str, dict[str, Any]] = field(default_factory=dict)  # as GET /v2/service/people has them
+    changes: list[dict[str, Any]] = field(default_factory=list)  # what this service sent, in order
+    reports: list[dict[str, Any]] = field(default_factory=list)
     comments: dict[str, str] = field(default_factory=dict)  # comment id: photo id
     down: bool = False
 
@@ -80,8 +83,19 @@ class FakeVexAuth:
             user = self.codes.pop(body["code"], None)
             body = {"user": {"id": user, "login": f"user{user}", "display_name": f"User{user}"}}
             return httpx.Response(200, json=body) if user else httpx.Response(400, json={})
-        if path.startswith("/v2/social/cats/blocks/"):
-            (self.blocked.add if request.method == "PUT" else self.blocked.discard)(path.rsplit("/", 1)[1])
+        if path == "/v2/service":
+            self.reports.append(json.loads(request.content))
+            return httpx.Response(204)
+        if path == "/v2/service/people":
+            return httpx.Response(200, json={"items": list(self.people.values())})
+        if path.startswith("/v2/service/people/"):
+            user, body = path.rsplit("/", 1)[1], json.loads(request.content)
+            self.changes.append(body)
+            held = self.people.pop(user, {"permissions": []})
+            given = held["permissions"] if body["permissions"] is None else body["permissions"]
+            if given or not body["comment"]:
+                kept = {"login": body["login"], "permissions": given, "comment": body["comment"]}
+                self.people[user] = {"id": user, "display_name": None, **kept}
             return httpx.Response(204)
         if path.startswith("/v2/social/cats/comments/"):
             item = self.comments.pop(path.rsplit("/", 1)[1], None)
@@ -103,6 +117,7 @@ class Gallery:
     auth: FakeVexAuth
     folder: Path
     now: datetime
+    app: FastAPI
     ticks: float = 0  # vex-auth's counts are asked for again once this has moved on
     site_up: bool = True
     owner: dict[str, str] = field(default_factory=dict)
@@ -110,6 +125,10 @@ class Gallery:
     async def sign_in(self) -> None:
         got = await self.http.post("/api/v2/session", json={"code": "owner-code"})
         self.owner = {"Authorization": f"Bearer {got.json()['token']}"}
+
+    @property
+    def blocked(self) -> set[str]:
+        return {i for i, p in self.auth.people.items() if not p["comment"]}
 
     async def let(self, user_id: str, **what: bool) -> httpx.Response:
         """Sets what someone may do, as the owner."""
@@ -184,7 +203,7 @@ async def g(engine: AsyncEngine, tmp_path: Path) -> AsyncIterator[Gallery]:
     app = create_app(settings, engine=engine, auth=auth, site=site, clock=lambda: gallery.now)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://cats.test") as http:
         # 01:00 UTC on the 20th: still the 19th in São Paulo.
-        gallery = Gallery(http, fake, tmp_path / "photos", datetime(2026, 12, 20, 1, tzinfo=UTC))
+        gallery = Gallery(http, fake, tmp_path / "photos", datetime(2026, 12, 20, 1, tzinfo=UTC), app)
         await gallery.sign_in()
         yield gallery
     await auth.aclose()

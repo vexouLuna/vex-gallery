@@ -10,7 +10,7 @@ Anyone:
   GET  /api/v2/access/{twitch id}               what that person may do
 
 With the pass POST /api/v2/session {code} gives as a Bearer token. The owners (GALLERY_OWNER_IDS) may do all of it,
-others what their row in `people` says:
+others what vex-auth says, where vexoul.net's permissions page changes the same list:
   POST /api/v2/photos, PATCH and DELETE on one  "upload", and only their own
   POST and PATCH on cats                        "cats"; DELETE is the owners'
   GET  /api/v2/people, PUT on one               "moderate", who can only change who may comment
@@ -62,6 +62,7 @@ from vex_platform.embeds import Embed, EmbedImage, with_embed
 
 from vex_gallery import __version__, born, images
 from vex_gallery.auth import AuthError, Counts, Passes, User, VexAuth
+from vex_gallery.auth import Person as Held
 from vex_gallery.config import Settings
 from vex_gallery.db import cats, names, people, photo_cats, photos
 from vex_gallery.order import Entry, Sort, is_key, page
@@ -98,8 +99,9 @@ Id = Annotated[int, Field(ge=1, le=BIGINT_MAX)]
 PathId = Annotated[int, Path(ge=1, le=BIGINT_MAX)]
 TwitchId = Annotated[str, Path(pattern=r"^[0-9]{1,20}$")]
 
-# What someone with no row in `people` may do.
-ANYONE = {"upload": False, "cats": False, "moderate": False, "comment": True}
+# What the owners can give someone, as the permissions page shows it.
+PERMISSIONS = {"upload": "Add photos", "cats": "Add and edit cats", "moderate": "Moderate comments"}
+REPORT_RETRY_SECONDS = 30
 
 
 # ── models ────────────────────────────────────────────────────────────────────
@@ -169,13 +171,23 @@ class PersonIn(ApiModel):
     comment: bool = Field(description="False: they can't comment")
 
 
-class Person(PersonIn):
+class OwnerOut(ApiModel):
     id: str
-    updated_at: UtcDatetime
+    login: str | None = Field(description="Null until they have changed something here")
+
+
+class Person(ApiModel):
+    id: str
+    login: str | None
+    upload: bool
+    cats: bool
+    moderate: bool
+    comment: bool
 
 
 class PersonPage(ApiModel):
     items: list[Person]
+    owners: list[OwnerOut] = Field(description="From the settings, so nobody can change them")
     next_cursor: None = None
 
 
@@ -288,9 +300,28 @@ def create_app(
     def today() -> date:
         return clock().astimezone(settings.tz).date()
 
+    async def report() -> None:
+        """Tells vex-auth what can be given here and who the owners are, until it has heard."""
+        while True:
+            try:
+                async with db.connect() as conn:
+                    before = [
+                        {"id": r.id, "login": r.login, "permissions": [p for p in PERMISSIONS if getattr(r, p)]}
+                        for r in await conn.execute(select(people))
+                    ]
+                await vex_auth.report(PERMISSIONS, sorted(settings.owners), before)
+                return
+            except AuthError as exc:
+                log.warning("permissions.report_failed", error=str(exc))
+            except Exception:
+                log.exception("permissions.report_failed")
+            await asyncio.sleep(REPORT_RETRY_SECONDS)
+
     @asynccontextmanager
     async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+        reporting = asyncio.create_task(report())
         yield
+        reporting.cancel()
         if auth is None:
             await vex_auth.aclose()
         if site is None:
@@ -322,14 +353,20 @@ def create_app(
     ReadConn = Annotated[AsyncConnection, Depends(reading, scope="function")]  # noqa: N806
     WriteConn = Annotated[AsyncConnection, Depends(writing, scope="function")]  # noqa: N806
 
+    auth_down = ApiError(503, "unavailable", "The sign-in service can't be reached, so nothing was changed. Try again.")
+
     async def access_of(user_id: str) -> Access:
         if user_id in settings.owners:
             return Access(upload=True, cats=True, moderate=True, owner=True)
-        async with db.connect() as conn:
-            row = (await conn.execute(select(people).where(people.c.id == user_id))).first()
-        if row is None:
-            return Access(upload=False, cats=False, moderate=False, owner=False)
-        return Access(upload=row.upload, cats=row.cats, moderate=row.moderate, owner=False)
+        held = (await people_now()).get(user_id)
+        return Access(owner=False, **{p: held is not None and p in held.permissions for p in PERMISSIONS})
+
+    async def people_now(*, fresh: bool = False) -> dict[str, Held]:
+        try:
+            return await vex_auth.people(fresh=fresh)
+        except AuthError as exc:
+            log.warning("people.failed", error=str(exc))
+            raise auth_down from None
 
     def may(what: Literal["upload", "cats", "moderate", "owner"]) -> Callable[[Request], Awaitable[Caller]]:
         async def guard(request: Request) -> Caller:
@@ -751,45 +788,53 @@ def create_app(
 
     # ── people, comments and the audit log ────────────────────────────────────
 
-    auth_down = ApiError(503, "unavailable", "The sign-in service can't be reached, so nothing was changed. Try again.")
+    def person_json(user_id: str, held: Held | None) -> Person:
+        held = held or Held(user_id, None)
+        may_do = {p: p in held.permissions for p in PERMISSIONS}
+        return Person(id=user_id, login=held.login, comment=held.comment, **may_do)
 
     @app.get("/api/v2/people", tags=["people"])
     async def people_index(_: Moderator, conn: ReadConn) -> PersonPage:
-        """Everyone who may do more, or less, than anyone can. The owners aren't listed."""
-        rows = await conn.execute(select(people).order_by(people.c.login, people.c.id))
-        return PersonPage(items=[Person(**r._mapping) for r in rows])
+        """Everyone who may do more, or less, than anyone can, and the owners."""
+        held = await people_now(fresh=True)
+        wanted = select(names.c.id, names.c.login).where(names.c.id.in_(settings.owners))
+        logins = {r.id: r.login for r in await conn.execute(wanted)}
+        return PersonPage(
+            items=[person_json(i, p) for i, p in held.items() if i not in settings.owners],
+            owners=[OwnerOut(id=i, login=logins.get(i)) for i in sorted(settings.owners)],
+        )
 
     @app.put("/api/v2/people/{user_id}", tags=["people"])
     async def person_put(user_id: TwitchId, body: PersonIn, who: Moderator, conn: WriteConn) -> Person:
         """Sets all of it. Someone who may do just what anyone can is no longer listed."""
         if user_id in settings.owners:
             raise ApiError(403, "is_owner", "The owner can always do everything.")
-        # One change at a time, so a moderator can't put back what an owner is taking away.
-        await conn.execute(text("LOCK TABLE people IN SHARE ROW EXCLUSIVE MODE"))
-        row = (await conn.execute(select(people).where(people.c.id == user_id))).first()
-        old = {k: getattr(row, k) for k in ANYONE} if row else ANYONE
-        new = body.model_dump(include=set(ANYONE))
+        old = person_json(user_id, (await people_now(fresh=True)).get(user_id))
+        new: Person = old.model_copy(update=body.model_dump())
+        what = {*PERMISSIONS, "comment"}
         if not who.access.owner:
-            if {**new, "comment": old["comment"]} != old:
+            if new.model_dump(include=set(PERMISSIONS)) != old.model_dump(include=set(PERMISSIONS)):
                 raise ApiError(403, "not_allowed", "Only the owner can change that.")
-            if old["moderate"]:
+            if old.moderate:
                 raise ApiError(403, "not_allowed", "Only the owner can change a moderator.")
-        values = {"login": body.login.lower(), **new, "updated_at": clock()}
-        if new == ANYONE:
-            await conn.execute(delete(people).where(people.c.id == user_id))
-        else:
-            await conn.execute(
-                pg_insert(people).values(id=user_id, **values).on_conflict_do_update(index_elements=["id"], set_=values)
-            )
-        await who.changed(conn, "person.update", target("person", user_id), old, new, login=values["login"])
-        if new["comment"] != old["comment"]:
-            # Last, so a failure here undoes the rest.
-            try:
-                await vex_auth.set_commenting(user_id, new["comment"])
-            except AuthError as exc:
-                log.warning("person.block_failed", error=str(exc))
-                raise auth_down from None
-        return Person(id=user_id, **values)
+        login = body.login.lower()
+        await who.changed(
+            conn,
+            "person.update",
+            target("person", user_id),
+            old.model_dump(include=what),
+            new.model_dump(include=what),
+            login=login,
+        )
+        # A moderator's change leaves the rest out, so it can't put back what an owner is taking away.
+        given = [p for p in PERMISSIONS if getattr(new, p)] if who.access.owner else None
+        try:  # last, so a failure here undoes the audit row
+            await vex_auth.set_person(user_id, login, given, new.comment, who.user.id)
+        except AuthError as exc:
+            log.warning("person.update_failed", error=str(exc))
+            raise auth_down from None
+        new.login = login
+        return new
 
     @app.delete("/api/v2/comments/{comment_id}", status_code=204, tags=["people"])
     async def comment_delete(comment_id: PathId, who: Moderator) -> None:
