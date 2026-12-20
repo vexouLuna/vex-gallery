@@ -11,7 +11,6 @@ from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 from sqlalchemy import (
     BigInteger,
-    Boolean,
     Column,
     Date,
     DateTime,
@@ -65,19 +64,6 @@ photo_cats = Table(
     Index("photo_cats_cat_id", "cat_id"),
 )
 
-
-# Who could do what before vex-auth kept that. Only read, to hand it over the first time; drop it once that is done.
-people = Table(
-    "people",
-    metadata,
-    Column("id", Text, primary_key=True),  # the Twitch user id
-    Column("login", Text, nullable=False),
-    Column("upload", Boolean, nullable=False),
-    Column("cats", Boolean, nullable=False),
-    Column("moderate", Boolean, nullable=False),
-    Column("comment", Boolean, nullable=False),
-    Column("updated_at", DateTime(timezone=True), nullable=False),
-)
 
 # The Twitch names of those who change things here, as of their last pass: photos show who added them.
 names = Table(

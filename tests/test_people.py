@@ -6,11 +6,10 @@ import asyncio
 from typing import Any
 
 import pytest
-from sqlalchemy import insert, text
+from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from tests.conftest import OWNER, VIEWER, Gallery, code, jpeg
-from vex_gallery.db import people
 
 
 async def audit(g: Gallery, query: str = "") -> list[dict[str, Any]]:
@@ -128,11 +127,8 @@ async def test_without_vex_auth_only_the_owner_goes_on(g: Gallery) -> None:
     assert (await g.http.post("/api/v2/cats", headers=g.owner, json={"name": "A"})).status_code == 201
 
 
-async def test_the_report(g: Gallery, engine: AsyncEngine) -> None:
-    """At a start: what can be given, the owners, and who had what before vex-auth kept it."""
-    async with engine.begin() as conn:
-        row = {"id": VIEWER, "login": "user77", "upload": True, "cats": False, "moderate": True, "comment": True}
-        await conn.execute(insert(people).values(**row, updated_at=g.now))
+async def test_the_report(g: Gallery) -> None:
+    """At a start: what can be given, and the owners."""
     async with g.app.router.lifespan_context(g.app):
         async with asyncio.timeout(5):
             while not g.auth.reports:
@@ -140,7 +136,6 @@ async def test_the_report(g: Gallery, engine: AsyncEngine) -> None:
     (report,) = g.auth.reports
     assert [p["id"] for p in report["permissions"]] == ["upload", "cats", "moderate"]
     assert report["admins"] == ["1", OWNER]
-    assert report["people"] == [{"id": VIEWER, "login": "user77", "permissions": ["upload", "moderate"]}]
 
 
 async def test_a_block_vex_auth_did_not_take_is_not_kept(g: Gallery) -> None:
