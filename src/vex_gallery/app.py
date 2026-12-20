@@ -64,7 +64,7 @@ from vex_gallery import __version__, born, images
 from vex_gallery.auth import AuthError, Counts, Passes, User, VexAuth
 from vex_gallery.auth import Person as Held
 from vex_gallery.config import Settings
-from vex_gallery.db import cats, names, people, photo_cats, photos
+from vex_gallery.db import cats, names, photo_cats, photos
 from vex_gallery.order import Entry, Sort, is_key, page
 
 log = structlog.get_logger(__name__)
@@ -304,12 +304,7 @@ def create_app(
         """Tells vex-auth what can be given here and who the owners are, until it has heard."""
         while True:
             try:
-                async with db.connect() as conn:
-                    before = [
-                        {"id": r.id, "login": r.login, "permissions": [p for p in PERMISSIONS if getattr(r, p)]}
-                        for r in await conn.execute(select(people))
-                    ]
-                await vex_auth.report(PERMISSIONS, sorted(settings.owners), before)
+                await vex_auth.report(PERMISSIONS, sorted(settings.owners))
                 return
             except AuthError as exc:
                 log.warning("permissions.report_failed", error=str(exc))

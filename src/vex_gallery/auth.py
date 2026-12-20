@@ -157,10 +157,10 @@ class VexAuth:
         if resp.status_code != 204:
             raise AuthError(f"vex-auth answered {resp.status_code} to clearing a photo")
 
-    async def report(self, permissions: dict[str, str], admins: list[str], people: list[dict[str, Any]]) -> None:
-        """What there is to give here, and who has it all. `people` counts only the first time vex-auth hears it."""
+    async def report(self, permissions: dict[str, str], admins: list[str]) -> None:
+        """What there is to give here, and who has it all."""
         listed = [{"id": k, "label": v} for k, v in permissions.items()]
-        body = {"permissions": listed, "admins": admins, "people": people}
+        body = {"permissions": listed, "admins": admins}
         resp = await self._call("PUT", "/v2/service", json=body)
         if resp.status_code != 204:
             raise AuthError(f"vex-auth answered {resp.status_code} to the permissions")
