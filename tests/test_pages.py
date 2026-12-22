@@ -3,7 +3,10 @@ from __future__ import annotations
 import html
 import re
 
+import pytest
+
 from tests.conftest import SHELL, Gallery
+from vex_gallery.app import plain
 
 
 def tags(page: str) -> dict[str, str]:
@@ -40,6 +43,27 @@ async def test_a_cats_preview(g: Gallery) -> None:
     seen = tags((await g.http.get("/cats/mochi")).text)
     assert (seen["og:title"], seen["og:description"]) == ("Mochi", "about 3 years · Loud. Very.")
     assert "og:image" not in seen
+
+
+@pytest.mark.parametrize(
+    ("text", "shown"),
+    [
+        ("**a** *b* ***c***", "a b c"),
+        ("**a *b* c** *d **e** f*", "a b c d e f"),
+        ("Likes:\n- *fish*\n* naps", "Likes:\n• fish\n• naps"),
+        ("[**a** b](https://x.test/a_(b)?c=1).", "a b."),
+        ("2 * 3 * 4, **, * and **open - so", "2 * 3 * 4, **, * and **open - so"),
+        ("[a](javascript:alert(1))", "[a](javascript:alert(1))"),
+    ],
+)
+def test_a_description_without_its_marks(text: str, shown: str) -> None:
+    assert plain(text) == shown
+
+
+async def test_a_cats_preview_has_no_marks(g: Gallery) -> None:
+    await g.cat("Mochi", description="**Loud** and *round*.")
+    seen = tags((await g.http.get("/cats/mochi")).text)
+    assert seen["og:description"] == "Loud and round."
 
 
 async def test_unknown_pages_are_the_site_with_a_404(g: Gallery) -> None:

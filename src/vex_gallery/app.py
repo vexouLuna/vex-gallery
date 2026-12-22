@@ -86,6 +86,14 @@ def clean(value: str) -> str:
     return "".join(ch for ch in value if ch == "\n" or unicodedata.category(ch) != "Cc").strip()
 
 
+def plain(value: str) -> str:
+    """A cat's description without its formatting marks, by the same rules as `format.ts` in vex-felons."""
+    value = re.sub(r"^[^\S\n]*[-*] +(?=\S)", "• ", value, flags=re.M)
+    value = re.sub(r"\[([^\[\]\n]+)\]\(https?://(?:[^\s()]|\([^\s()]*\))+\)", r"\1", value)
+    value = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*(?!\*)", r"\1", value)
+    return re.sub(r"\*(?=[^\s*])([^*\n]+?)(?<=\S)\*", r"\1", value)
+
+
 def slugify(name: str) -> str:
     """ "Señor Bigodes" → "senor-bigodes"; empty for a name with no Latin letters or digits."""
     plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
@@ -145,7 +153,7 @@ class PhotoDetail(Photo):
 class Cat(CatRef):
     born: str | None = Field(description="YYYY, YYYY-MM or YYYY-MM-DD")
     age: str | None = Field(description='In words: "3 years, 2 months", "about 3 years"')
-    description: str
+    description: str = Field(description="May have **bold**, *italic*, [links](https://…) and `- ` lists")
     portrait: Picture | None = Field(description="The one chosen, or else the cat's newest photo")
     portrait_id: int | None = Field(description="The one chosen; null when none was")
     photos: int
@@ -914,7 +922,7 @@ def create_app(
         cat = found[0]
         embed = Embed(
             title=cat.name,
-            description=" · ".join(p for p in (cat.age, cat.description) if p),
+            description=" · ".join(p for p in (cat.age, plain(cat.description)) if p),
             url=f"{settings.public_url}/cats/{cat.slug}",
             site_name=settings.site_name,
             image=embed_image(cat.portrait, cat.name) if cat.portrait else None,

@@ -22,6 +22,8 @@ and comments each photo has.
   can set any past day.
 - **A cat's born date** can be a full date, a month or only a year (`2023-10-19`, `2023-10`, `2023`). The age follows:
   "3 years, 2 months", or "about 3 years" from a year alone.
+- **A cat's description** can have `**bold**`, `*italic*`, `[links](https://…)` and `- ` lists. It is stored as typed; the
+  site draws the formatting, and link previews leave the marks out.
 - **Who may do what:** the Twitch users in `GALLERY_OWNER_IDS` may do everything. They can let others add photos (and
   edit or delete their own), add and edit cats, or moderate: delete comments and say who may comment. Anyone who signs
   in may comment until they are blocked. vex-auth keeps the list, which vexoul.net's permissions page changes too;
