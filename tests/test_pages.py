@@ -48,12 +48,9 @@ async def test_a_cats_preview(g: Gallery) -> None:
 @pytest.mark.parametrize(
     ("text", "shown"),
     [
-        ("**a** *b* ***c***", "a b c"),
-        ("**a *b* c** *d **e** f*", "a b c d e f"),
-        ("Likes:\n- *fish*\n* naps", "Likes:\n• fish\n• naps"),
-        ("[**a** b](https://x.test/a_(b)?c=1).", "a b."),
-        ("2 * 3 * 4, **, * and **open - so", "2 * 3 * 4, **, * and **open - so"),
-        ("[a](javascript:alert(1))", "[a](javascript:alert(1))"),
+        ("<h1>Icey</h1><p>a <b>b</b><br>c &amp; d</p><hr><ul><li>e</li><li>f</li></ul>", "Icey\na b\nc & d\n• e\n• f"),
+        ('<p><span style="color: red">a</span> &lt;b&gt;</p>', "a <b>"),
+        ("**Icey**\n*Provolone's brother*\n\n2 * 3 * 4 <3", "Icey\nProvolone's brother\n\n2 * 3 * 4 <3"),
     ],
 )
 def test_a_description_without_its_marks(text: str, shown: str) -> None:
@@ -61,7 +58,7 @@ def test_a_description_without_its_marks(text: str, shown: str) -> None:
 
 
 async def test_a_cats_preview_has_no_marks(g: Gallery) -> None:
-    await g.cat("Mochi", description="**Loud** and *round*.")
+    await g.cat("Mochi", description="<h2>Loud</h2><p>and <i>round</i>.</p>")
     seen = tags((await g.http.get("/cats/mochi")).text)
     assert seen["og:description"] == "Loud and round."
 

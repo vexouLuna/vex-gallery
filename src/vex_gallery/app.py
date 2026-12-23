@@ -30,6 +30,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
+from html.parser import HTMLParser
 from typing import Annotated, Any, Literal
 
 import httpx
@@ -71,6 +72,7 @@ log = structlog.get_logger(__name__)
 
 UPLOAD_MAX = 40 * 1024 * 1024  # bytes
 TEXT_MAX, NAME_MAX, SLUG_MAX, CATS_MAX = 2000, 60, 60, 20
+HTML_MAX = 10_000  # its tags count too
 BIGINT_MAX = 2**63 - 1
 SHELL_SECONDS = 60  # how long a deploy of the site may take to reach /p and /cats
 READY_TIMEOUT_S = 5
@@ -86,10 +88,31 @@ def clean(value: str) -> str:
     return "".join(ch for ch in value if ch == "\n" or unicodedata.category(ch) != "Cc").strip()
 
 
+class Words(HTMLParser):
+    """The text of some HTML, with its lines."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.found = ""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "li":
+            self.found += "\n• "
+        elif tag in {"p", "div", "h1", "h2", "h3", "br", "hr", "ul", "ol", "blockquote"}:
+            self.found += "\n"
+
+    def handle_data(self, data: str) -> None:
+        self.found += data
+
+
 def plain(value: str) -> str:
-    """A cat's description without its formatting marks, by the same rules as `format.ts` in vex-felons."""
-    value = re.sub(r"^[^\S\n]*[-*] +(?=\S)", "• ", value, flags=re.M)
-    value = re.sub(r"\[([^\[\]\n]+)\]\(https?://(?:[^\s()]|\([^\s()]*\))+\)", r"\1", value)
+    """A cat's description without its formatting."""
+    if re.match(r"<(p|div|h[1-3]|ul|ol|blockquote|hr)\b", value):
+        words = Words()
+        words.feed(value)
+        words.close()
+        return re.sub(r"\s*\n\s*", "\n", words.found).strip()
+    # Until 2026-12-23 it was plain text with **bold** and *italic*, and stays so until its next save.
     value = re.sub(r"\*\*(?=\S)(.+?)(?<=\S)\*\*(?!\*)", r"\1", value)
     return re.sub(r"\*(?=[^\s*])([^*\n]+?)(?<=\S)\*", r"\1", value)
 
@@ -101,6 +124,7 @@ def slugify(name: str) -> str:
 
 
 Text = Annotated[str, AfterValidator(clean), Field(max_length=TEXT_MAX)]
+Html = Annotated[str, AfterValidator(clean), Field(max_length=HTML_MAX)]
 Name = Annotated[str, AfterValidator(clean), AfterValidator(lambda v: " ".join(v.split()))]
 Slug = Annotated[str, Field(pattern=SLUG_PATTERN, max_length=SLUG_MAX)]
 Id = Annotated[int, Field(ge=1, le=BIGINT_MAX)]
@@ -153,7 +177,7 @@ class PhotoDetail(Photo):
 class Cat(CatRef):
     born: str | None = Field(description="YYYY, YYYY-MM or YYYY-MM-DD")
     age: str | None = Field(description='In words: "3 years, 2 months", "about 3 years"')
-    description: str = Field(description="May have **bold**, *italic*, [links](https://…) and `- ` lists")
+    description: str = Field(description="HTML as it was sent: allow only known tags before showing it")
     portrait: Picture | None = Field(description="The one chosen, or else the cat's newest photo")
     portrait_id: int | None = Field(description="The one chosen; null when none was")
     photos: int
@@ -218,14 +242,14 @@ class CatIn(ApiModel):
     name: Name = Field(min_length=1, max_length=NAME_MAX)
     slug: Slug | None = Field(None, description="Its address. Made from the name when left out")
     born: str | None = None
-    description: Text = ""
+    description: Html = ""
 
 
 class CatPatch(ApiModel):
     name: Name = Field("", min_length=1, max_length=NAME_MAX)
     slug: Slug = ""
     born: str | None = None
-    description: Text = ""
+    description: Html = ""
     portrait_id: Id | None = None
 
 
