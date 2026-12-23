@@ -122,9 +122,12 @@ class Gallery:
     site_up: bool = True
     owner: dict[str, str] = field(default_factory=dict)
 
+    async def headers_for(self, code: str) -> dict[str, str]:
+        got = await self.http.post("/api/v2/session", json={"code": code})
+        return {"Authorization": f"Bearer {got.json()['token']}"}
+
     async def sign_in(self) -> None:
-        got = await self.http.post("/api/v2/session", json={"code": "owner-code"})
-        self.owner = {"Authorization": f"Bearer {got.json()['token']}"}
+        self.owner = await self.headers_for("owner-code")
 
     @property
     def blocked(self) -> set[str]:
@@ -137,12 +140,13 @@ class Gallery:
 
     async def as_viewer(self) -> dict[str, str]:
         self.auth.codes["viewer-code"] = VIEWER
-        got = await self.http.post("/api/v2/session", json={"code": "viewer-code"})
-        return {"Authorization": f"Bearer {got.json()['token']}"}
+        return await self.headers_for("viewer-code")
 
-    async def upload(self, data: bytes | None = None, **fields: Any) -> httpx.Response:
+    async def upload(
+        self, data: bytes | None = None, *, headers: dict[str, str] | None = None, **fields: Any
+    ) -> httpx.Response:
         files = {"file": ("cat.jpg", data if data is not None else jpeg(), "image/jpeg")}
-        return await self.http.post("/api/v2/photos", headers=self.owner, files=files, data=fields)
+        return await self.http.post("/api/v2/photos", headers=headers or self.owner, files=files, data=fields)
 
     async def add(self, **fields: Any) -> int:
         got = await self.upload(**fields)

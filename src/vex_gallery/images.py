@@ -72,7 +72,8 @@ def save(data: bytes, folder: Path) -> Saved:
             when = taken_on(opened)
             opened.draft("RGB", (LARGE, LARGE))  # a JPEG decodes straight to the next size up
             opened.load()
-            image = _srgb(ImageOps.exif_transpose(opened))
+            ImageOps.exif_transpose(opened, in_place=True)  # no second full-size copy
+            image = _srgb(opened)
             image.thumbnail((LARGE, LARGE), Image.Resampling.LANCZOS)
     except (UnidentifiedImageError, Image.DecompressionBombError):
         raise BadImageError("Only JPEG, PNG and WebP pictures can be uploaded.") from None
