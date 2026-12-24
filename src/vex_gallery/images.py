@@ -31,8 +31,12 @@ class Saved:
     taken_on: date | None  # from the file, when it says
 
 
+def name_of(key: str, *, small: bool = False) -> str:
+    return f"{key}{'-s' if small else ''}.jpg"
+
+
 def path_of(folder: Path, key: str, *, small: bool = False) -> Path:
-    return folder / f"{key}{'-s' if small else ''}.jpg"
+    return folder / name_of(key, small=small)
 
 
 def taken_on(image: Image.Image) -> date | None:
@@ -72,7 +76,8 @@ def save(data: bytes, folder: Path) -> Saved:
             when = taken_on(opened)
             opened.draft("RGB", (LARGE, LARGE))  # a JPEG decodes straight to the next size up
             opened.load()
-            image = _srgb(ImageOps.exif_transpose(opened))
+            ImageOps.exif_transpose(opened, in_place=True)  # no second full-size copy
+            image = _srgb(opened)
             image.thumbnail((LARGE, LARGE), Image.Resampling.LANCZOS)
     except (UnidentifiedImageError, Image.DecompressionBombError):
         raise BadImageError("Only JPEG, PNG and WebP pictures can be uploaded.") from None
