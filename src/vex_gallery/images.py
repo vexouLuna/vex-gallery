@@ -31,8 +31,12 @@ class Saved:
     taken_on: date | None  # from the file, when it says
 
 
+def name_of(key: str, *, small: bool = False) -> str:
+    return f"{key}{'-s' if small else ''}.jpg"
+
+
 def path_of(folder: Path, key: str, *, small: bool = False) -> Path:
-    return folder / f"{key}{'-s' if small else ''}.jpg"
+    return folder / name_of(key, small=small)
 
 
 def taken_on(image: Image.Image) -> date | None:
