@@ -14,7 +14,7 @@ dependencies = [
   "pydantic-settings>=2.16.0",
   "httpx>=0.28.1",
   "pillow>=12.0.0",
-  "python-multipart>=0.0.20",
+  "python-multipart>=0.0.37",
   "structlog>=26.1.0",
   "tzdata>=2025.2", # the slim image has no time zones of its own
   # API conventions and link previews. A tarball, since the image has no git.
