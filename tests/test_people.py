@@ -9,7 +9,7 @@ import pytest
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from tests.conftest import OWNER, VIEWER, Gallery, code, jpeg
+from tests.conftest import OWNER, VIEWER, Gallery, code
 
 
 async def audit(g: Gallery, query: str = "") -> list[dict[str, Any]]:
@@ -41,8 +41,7 @@ async def test_an_uploader_has_only_their_own_photos(g: Gallery, engine: AsyncEn
     owners = await g.add()
     await g.let(VIEWER, upload=True)
     theirs = await g.as_viewer()
-    files = {"file": ("cat.jpg", jpeg(), "image/jpeg")}
-    mine = (await g.http.post("/api/v2/photos", headers=theirs, files=files)).json()
+    mine = (await g.upload(headers=theirs)).json()
     assert mine["added_by"] == {"id": VIEWER, "login": "user77", "display_name": "User77"}
     async with engine.begin() as conn:  # as photos from before this was kept
         await conn.execute(text("UPDATE photos SET added_by = NULL WHERE id = :id"), {"id": owners})
@@ -70,8 +69,7 @@ async def test_a_cat_keeper_adds_and_edits_but_does_not_delete(g: Gallery) -> No
     assert (await g.http.post("/api/v2/cats", headers=theirs, json={"name": "Mochi"})).status_code == 201
     assert (await g.http.patch("/api/v2/cats/mochi", headers=theirs, json={"born": "2020"})).status_code == 200
     assert code(await g.http.delete("/api/v2/cats/mochi", headers=theirs)) == (403, "not_allowed")
-    files = {"file": ("cat.jpg", jpeg(), "image/jpeg")}
-    assert code(await g.http.post("/api/v2/photos", headers=theirs, files=files)) == (403, "not_allowed")
+    assert code(await g.upload(headers=theirs)) == (403, "not_allowed")
 
 
 async def test_a_moderator(g: Gallery) -> None:
@@ -111,11 +109,10 @@ async def test_a_change_made_on_the_permissions_page(g: Gallery) -> None:
     g.auth.people[VIEWER] = theirs
     g.ticks += 10
     headers = await g.as_viewer()
-    files = {"file": ("cat.jpg", jpeg(), "image/jpeg")}
-    assert (await g.http.post("/api/v2/photos", headers=headers, files=files)).status_code == 201
+    assert (await g.upload(headers=headers)).status_code == 201
     g.auth.people.clear()
     g.ticks += 10
-    assert code(await g.http.post("/api/v2/photos", headers=headers, files=files)) == (403, "not_allowed")
+    assert code(await g.upload(headers=headers)) == (403, "not_allowed")
 
 
 async def test_without_vex_auth_only_the_owner_goes_on(g: Gallery) -> None:

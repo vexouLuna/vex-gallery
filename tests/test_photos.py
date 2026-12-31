@@ -5,7 +5,7 @@ from datetime import timedelta
 from typing import Any
 
 import pytest
-from PIL import Image, ImageCms, PngImagePlugin
+from PIL import Image, ImageCms
 
 from tests.conftest import Gallery, code, jpeg
 from vex_gallery.images import LARGE, SMALL
@@ -98,7 +98,7 @@ async def test_bad_files(g: Gallery, data: bytes) -> None:
 
 async def test_a_picture_with_too_many_pixels_is_refused_unread(g: Gallery) -> None:
     out = io.BytesIO()
-    Image.new("1", (12_000, 10_000)).save(out, "PNG", pnginfo=PngImagePlugin.PngInfo())
+    Image.new("1", (12_000, 10_000)).save(out, "PNG")
     got = await g.upload(out.getvalue())
     assert code(got) == (422, "bad_image")
     assert "megapixels" in got.json()["detail"]

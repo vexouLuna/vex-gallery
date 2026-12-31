@@ -38,7 +38,7 @@ import structlog
 from fastapi import Depends, FastAPI, Path, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 from pydantic import AfterValidator, Field
-from sqlalchemy import delete, func, insert, select, text, tuple_, update
+from sqlalchemy import Row, delete, func, insert, select, text, tuple_, update
 from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
@@ -119,8 +119,8 @@ def plain(value: str) -> str:
 
 def slugify(name: str) -> str:
     """ "Señor Bigodes" → "senor-bigodes"; empty for a name with no Latin letters or digits."""
-    plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
-    return re.sub(r"[^a-z0-9]+", "-", plain).strip("-")[:SLUG_MAX].strip("-")
+    ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+    return re.sub(r"[^a-z0-9]+", "-", ascii_name).strip("-")[:SLUG_MAX].strip("-")
 
 
 Text = Annotated[str, AfterValidator(clean), Field(max_length=TEXT_MAX)]
@@ -292,19 +292,19 @@ def shown_day(day: date) -> str:
     return f"{day:%B} {day.day}, {day.year}"
 
 
-def photo_facts(photo: Photo) -> dict[str, Any]:
+def photo_facts(photo: Photo | Row[Any], tagged: list[CatRef]) -> dict[str, Any]:
     """The photo, for the audit log."""
-    return {"text": photo.text, "taken_on": photo.taken_on, "cats": [c.name for c in photo.cats]}
+    return {"text": photo.text, "taken_on": photo.taken_on, "cats": [c.name for c in tagged]}
 
 
-def cat_facts(cat: Cat) -> dict[str, Any]:
-    return dict(cat.model_dump(include={"name", "slug", "born", "description", "portrait_id"}))
+def cat_facts(cat: Cat | Row[Any]) -> dict[str, Any]:
+    return {k: getattr(cat, k) for k in ("name", "slug", "born", "description", "portrait_id")}
 
 
 def counted(counts: Counts) -> list[str]:
     """What a link preview says about them: nothing about nothing."""
     likes = [f"♥ {counts.likes}"] if counts.likes else []
-    return likes + ([f"{counts.comments} comment{'' if counts.comments == 1 else 's'}"] if counts.comments else [])
+    return likes + ([born.count(counts.comments, "comment")] if counts.comments else [])
 
 
 def create_app(
@@ -422,8 +422,8 @@ def create_app(
 
     def picture(row: Any) -> dict[str, Any]:
         return {
-            "url": f"/photos/{row.key}.jpg",
-            "small_url": f"/photos/{row.key}-s.jpg",
+            "url": f"/photos/{images.name_of(row.key)}",
+            "small_url": f"/photos/{images.name_of(row.key, small=True)}",
             "width": row.width,
             "height": row.height,
         }
@@ -471,6 +471,21 @@ def create_app(
         if not found:
             raise ApiError(404, "not_found", "There is no such photo.")
         return found[0]
+
+    async def locked_theirs(conn: AsyncConnection, photo_id: int, who: Caller) -> tuple[Row[Any], dict[str, Any]]:
+        """The photo's row, locked and theirs to change, and its facts as they are."""
+        row = (await conn.execute(select(photos).where(photos.c.id == photo_id).with_for_update())).first()
+        if row is None:
+            raise ApiError(404, "not_found", "There is no such photo.")
+        check_theirs(who, row.added_by)
+        return row, photo_facts(row, (await cats_in(conn, [photo_id]))[photo_id])
+
+    async def cat_row(conn: AsyncConnection, slug: str, *, lock: bool = False) -> Row[Any]:
+        query = select(cats).where(cats.c.slug == slug)
+        row = (await conn.execute(query.with_for_update() if lock else query)).first()
+        if row is None:
+            raise ApiError(404, "not_found", "There is no such cat.")
+        return row
 
     async def cats_json(conn: AsyncConnection, slug: str | None = None) -> list[Cat]:
         query = select(cats).order_by(cats.c.name, cats.c.id)
@@ -704,7 +719,7 @@ def create_app(
                 assert photo_id is not None
                 await tag(conn, photo_id, cat_ids)
                 photo = await one_photo(conn, photo_id, {})
-                await who.did(conn, "photo.create", target("photo", photo_id), after=photo_facts(photo))
+                await who.did(conn, "photo.create", target("photo", photo_id), after=photo_facts(photo, photo.cats))
         except BaseException:
             images.delete(folder, saved.key)
             raise
@@ -717,28 +732,21 @@ def create_app(
         changes: dict[str, Any] = body.model_dump(exclude_unset=True, exclude={"cats"})
         if "taken_on" in changes:
             check_day(body.taken_on)
-        row = (await conn.execute(select(photos.c.added_by).where(photos.c.id == photo_id).with_for_update())).first()
-        if row is None:
-            raise ApiError(404, "not_found", "There is no such photo.")
-        check_theirs(who, row.added_by)
-        old = photo_facts(await one_photo(conn, photo_id, {}))
+        counts = await vex_auth.counts()  # asked before the row is locked: it can take a while
+        _, old = await locked_theirs(conn, photo_id, who)
         if changes:
             await conn.execute(update(photos).where(photos.c.id == photo_id).values(**changes))
         if "cats" in body.model_fields_set:
             await tag(conn, photo_id, body.cats)
-        photo = await one_photo(conn, photo_id, await vex_auth.counts())
-        await who.changed(conn, "photo.update", target("photo", photo_id), old, photo_facts(photo))
+        photo = await one_photo(conn, photo_id, counts)
+        await who.changed(conn, "photo.update", target("photo", photo_id), old, photo_facts(photo, photo.cats))
         return photo
 
     @app.delete("/api/v2/photos/{photo_id}", status_code=204, tags=["photos"])
     async def photo_delete(photo_id: PathId, who: PhotoKeeper) -> None:
         """The picture, its likes and its comments. Copies already cached last up to a day."""
         async with db.begin() as conn:
-            row = (await conn.execute(select(photos).where(photos.c.id == photo_id).with_for_update())).first()
-            if row is None:
-                raise ApiError(404, "not_found", "There is no such photo.")
-            check_theirs(who, row.added_by)
-            old = photo_facts(await one_photo(conn, photo_id, {}))
+            row, old = await locked_theirs(conn, photo_id, who)
             await conn.execute(delete(photos).where(photos.c.id == photo_id))
             await who.did(conn, "photo.delete", target("photo", photo_id), before=old)
         images.delete(folder, row.key)
@@ -787,10 +795,8 @@ def create_app(
         """Changes the fields sent. A new name keeps the address, so shared links go on working; send `slug`
         to change it too."""
         changes: dict[str, Any] = body.model_dump(exclude_unset=True)
-        cat_id = await conn.scalar(select(cats.c.id).where(cats.c.slug == slug).with_for_update())
-        if cat_id is None:
-            raise ApiError(404, "not_found", "There is no such cat.")
-        old = cat_facts(await one_cat(conn, slug))
+        row = await cat_row(conn, slug, lock=True)
+        cat_id, old = row.id, cat_facts(row)
         if "born" in changes:
             changes["born"] = check_born(body.born)
         if body.portrait_id is not None:
@@ -809,7 +815,7 @@ def create_app(
     @app.delete("/api/v2/cats/{slug}", status_code=204, tags=["cats"])
     async def cat_delete(slug: str, who: Owner, conn: WriteConn) -> None:
         """The cat and its tags. Its photos stay."""
-        old = cat_facts(await one_cat(conn, slug))
+        old = cat_facts(await cat_row(conn, slug))
         await conn.execute(delete(cats).where(cats.c.slug == slug))
         await who.did(conn, "cat.delete", target("cat", slug), before=old)
 
@@ -910,6 +916,10 @@ def create_app(
             raise StarletteHTTPException(503, "The site can't be loaded right now. Try again in a minute.")
         return shell
 
+    # Declared before a route's connection, so none is held while another server answers.
+    Shell = Annotated[str, Depends(site_shell)]  # noqa: N806
+    CountsNow = Annotated[dict[str, Counts] | None, Depends(vex_auth.counts)]  # noqa: N806
+
     def answer(page_html: str, status: int = 200) -> HTMLResponse:
         return HTMLResponse(page_html, status, headers={"Cache-Control": "no-cache"})
 
@@ -917,29 +927,26 @@ def create_app(
         return EmbedImage(settings.public_url + shown.url, shown.width, shown.height, alt)
 
     @app.api_route("/p/{photo_id}", methods=["GET", "HEAD"], response_class=HTMLResponse, tags=["pages"])
-    async def photo_page(photo_id: str, conn: ReadConn) -> Response:
-        html = await site_shell()
-        counts = await vex_auth.counts()
+    async def photo_page(photo_id: str, html: Shell, counts: CountsNow, conn: ReadConn) -> Response:
         wanted = [int(photo_id)] if re.fullmatch(r"[1-9][0-9]{0,17}", photo_id) else []
         found = await photos_json(conn, wanted, counts)
         if not found:
             return answer(html, 404)  # the site draws its own "not found"
         photo = found[0]
-        names = " & ".join(c.name for c in photo.cats)
+        cat_names = " & ".join(c.name for c in photo.cats)
         told = counted(Counts(photo.likes or 0, photo.comments or 0))
         # The counts first: the end of a long text is what gets cut.
         embed = Embed(
-            title=names or settings.site_name,
+            title=cat_names or settings.site_name,
             description=" · ".join([*told, shown_day(photo.taken_on), *([photo.text] if photo.text else [])]),
             url=f"{settings.public_url}/p/{photo.id}",
             site_name=settings.site_name,
-            image=embed_image(photo, names or "A cat"),
+            image=embed_image(photo, cat_names or "A cat"),
         )
         return answer(with_embed(html, embed))
 
     @app.api_route("/cats/{slug}", methods=["GET", "HEAD"], response_class=HTMLResponse, tags=["pages"])
-    async def cat_page(slug: str, conn: ReadConn) -> Response:
-        html = await site_shell()
+    async def cat_page(slug: str, html: Shell, conn: ReadConn) -> Response:
         found = await cats_json(conn, slug)
         if not found:
             return answer(html, 404)
